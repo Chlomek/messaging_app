@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'dart:math';
 
 Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   await Supabase.initialize(
     url: 'https://pgmkzrudgyynkftsnmif.supabase.co',
     anonKey: 'sb_publishable_aHVH-iAbDRUsckAELj9qLg_8Z11GOgt',
   );
-  runApp(MainApp());
+  runApp(const MainApp());
 }
 
 class MainApp extends StatelessWidget {
@@ -30,31 +32,105 @@ class BroadcastChatPage extends StatefulWidget {
 
 class _BroadcastChatPageState extends State<BroadcastChatPage> {
   final TextEditingController _messageController = TextEditingController();
+  final _supabase = Supabase.instance.client;
+  final Set<String> _seenMessageIds = <String>{};
 
-  // This can be replaced later by Supabase auth user IDs.
-  final List<String> _users = ['user_001', 'user_002'];
-  String _activeUserId = 'user_001';
+  late final RealtimeChannel _channel;
+
+  late final String _activeUserId;
+  bool _isRealtimeConnected = false;
 
   // One shared broadcast feed for both users.
-  final List<_ChatMessage> _messages = [
-    _ChatMessage(senderId: 'user_001', text: 'Hey there!'),
-    _ChatMessage(senderId: 'user_002', text: 'Hi! This is the same broadcast.'),
-  ];
+  final List<_ChatMessage> _messages = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _activeUserId = _generateSessionUserId();
+    _initializeRealtime();
+  }
+
+  String _generateSessionUserId() {
+    final random = Random();
+    final value = 1000 + random.nextInt(9000);
+    return value.toString();
+  }
 
   @override
   void dispose() {
+    _supabase.removeChannel(_channel);
     _messageController.dispose();
     super.dispose();
   }
 
-  void _sendMessage() {
+  Future<void> _initializeRealtime() async {
+    _channel = _supabase.channel('main_room');
+
+    _channel.onBroadcast(
+      event: 'chat_message',
+      callback: (payload) {
+        final messageId = payload['message_id'] as String?;
+        final senderId = payload['sender_id'] as String?;
+        final text = payload['text'] as String?;
+
+        if (messageId == null || senderId == null || text == null) {
+          return;
+        }
+
+        if (_seenMessageIds.contains(messageId)) {
+          return;
+        }
+
+        _seenMessageIds.add(messageId);
+
+        if (!mounted) return;
+        setState(() {
+          _messages.add(
+            _ChatMessage(
+              id: messageId,
+              senderId: senderId,
+              text: text,
+            ),
+          );
+        });
+      },
+    );
+
+    _channel.subscribe((status, [error]) {
+      if (!mounted) return;
+      setState(() {
+        _isRealtimeConnected = status == RealtimeSubscribeStatus.subscribed;
+      });
+      if (error != null) {
+        debugPrint('Realtime subscribe error: $error');
+      }
+    });
+  }
+
+  Future<void> _sendMessage() async {
     final text = _messageController.text.trim();
     if (text.isEmpty) return;
 
+    final messageId = '${DateTime.now().microsecondsSinceEpoch}_$_activeUserId';
+    final messagePayload = <String, String>{
+      'message_id': messageId,
+      'sender_id': _activeUserId,
+      'text': text,
+    };
+
+    _seenMessageIds.add(messageId);
+
     setState(() {
-      _messages.add(_ChatMessage(senderId: _activeUserId, text: text));
+      _messages.add(
+        _ChatMessage(id: messageId, senderId: _activeUserId, text: text),
+      );
       _messageController.clear();
     });
+
+    await _channel.sendBroadcastMessage(
+      event: 'chat_message',
+      payload: messagePayload,
+    );
   }
 
   @override
@@ -77,20 +153,24 @@ class _BroadcastChatPageState extends State<BroadcastChatPage> {
                     style: TextStyle(fontWeight: FontWeight.bold),
                   ),
                   const SizedBox(width: 8),
-                  DropdownButton<String>(
-                    value: _activeUserId,
-                    items: _users
-                        .map((userId) => DropdownMenuItem<String>(
-                              value: userId,
-                              child: Text(userId),
-                            ))
-                        .toList(),
-                    onChanged: (value) {
-                      if (value == null) return;
-                      setState(() {
-                        _activeUserId = value;
-                      });
-                    },
+                  Text(
+                    _activeUserId,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(width: 12),
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color:
+                          _isRealtimeConnected ? Colors.green : Colors.orange,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    _isRealtimeConnected ? 'online' : 'connecting',
+                    style: const TextStyle(fontSize: 12),
                   ),
                   const Spacer(),
                   const Text('broadcast: main_room'),
@@ -151,7 +231,9 @@ class _BroadcastChatPageState extends State<BroadcastChatPage> {
                         border: OutlineInputBorder(),
                         isDense: true,
                       ),
-                      onSubmitted: (_) => _sendMessage(),
+                      onSubmitted: (_) {
+                        _sendMessage();
+                      },
                     ),
                   ),
                   const SizedBox(width: 8),
@@ -170,8 +252,13 @@ class _BroadcastChatPageState extends State<BroadcastChatPage> {
 }
 
 class _ChatMessage {
-  _ChatMessage({required this.senderId, required this.text});
+  _ChatMessage({
+    required this.id,
+    required this.senderId,
+    required this.text,
+  });
 
+  final String id;
   final String senderId;
   final String text;
 }
